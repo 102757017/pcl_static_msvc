@@ -38,14 +38,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vcpkg-bincache
-          key: vcpkg-x86ws-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-x64ws-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
-            vcpkg-x86ws-
+            vcpkg-x64ws-
 
-      - name: Install PCL (x86-windows-static, /MT)
+      - name: Install PCL (x64-windows-static, /MT)
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          .\vcpkg\vcpkg.exe install --triplet x86-windows-static `
+          .\vcpkg\vcpkg.exe install --triplet x64-windows-static `
             --x-manifest-root=${{ github.workspace }} `
             --x-install-root=${{ github.workspace }}\vcpkg_installed `
             --clean-after-build
@@ -55,7 +55,7 @@ jobs:
         run: |
           cmake -S . -B build -A x64 `
             -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\vcpkg\scripts\buildsystems\vcpkg.cmake `
-            -DVCPKG_TARGET_TRIPLET=x86-windows-static `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
             -DVCPKG_MANIFEST_MODE=OFF `
             -DVCPKG_INSTALLED_DIR=${{ github.workspace }}\vcpkg_installed
 
