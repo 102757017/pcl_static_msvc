@@ -35,17 +35,24 @@ jobs:
         run: .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
 
       # 快照策略：vcpkg 二进制包 + 已安装树两层缓存，失败重跑从快照恢复，
-      # 只有 vcpkg.json 变化才触发增量重编
-      - name: Restore vcpkg caches
+      # 只有 vcpkg.json 变化才触发增量重编。
+      # actions/cache 的 version 由 path 决定，restore/save 两侧 path 必须一致，
+      # 因此按目录拆成两个 restore 步骤。
+      - name: Restore vcpkg installed-tree cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            vcpkg-bincache
-            vcpkg_installed
-          key: vcpkg-x64ws-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          path: vcpkg_installed
+          key: vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-x64ws-${{ hashFiles('vcpkg.json') }}-
-            vcpkg-x64ws-
+            vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json') }}-
+
+      - name: Restore vcpkg binary-package cache
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-bincache
+          key: vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json') }}-
 
       - name: Install PCL (x64-windows-static, /MT)
         run: |
@@ -114,7 +121,10 @@ jobs:
           }
 
           $depsList = (Get-Content deps.txt | Where-Object { $_ -match '\.dll' }) -join "`n"
-          Add-Content $env:GITHUB_STEP_SUMMARY "## pcl_bridge.dll build report`n`n### Imports`n```n$depsList`n````n### Exports`n```n$((Get-Content exports.txt | Select-String 'pb_') -join "`n")`n```"
+          $exportLines = (Get-Content exports.txt | Select-String 'pb_') -join "`n"
+          $fence = [string][char]96 * 3
+          $summary = @('## pcl_bridge.dll build report', '', '### Imports', $fence, $depsList, $fence, '', '### Exports', $fence, $exportLines, $fence) -join "`n"
+          Add-Content $env:GITHUB_STEP_SUMMARY $summary
           Write-Host "VERIFY_OK"
 
       - name: Show resolved versions
