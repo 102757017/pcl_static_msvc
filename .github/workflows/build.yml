@@ -38,26 +38,28 @@ jobs:
       # 只有 vcpkg.json 变化才触发增量重编。
       # actions/cache 的 version 由 path 决定，restore/save 两侧 path 必须一致，
       # 因此按目录拆成两个 restore 步骤。
+      # 缓存键纳入自定义 triplet：关闭 OpenMP 后 abi 全部变化，避免恢复到旧 OpenMP 构建
       - name: Restore vcpkg installed-tree cache
         uses: actions/cache/restore@v4
         with:
           path: vcpkg_installed
-          key: vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          key: vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json') }}-
+            vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json', 'triplets/**') }}-
 
       - name: Restore vcpkg binary-package cache
         uses: actions/cache/restore@v4
         with:
           path: vcpkg-bincache
-          key: vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          key: vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json') }}-
+            vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json', 'triplets/**') }}-
 
-      - name: Install PCL (x64-windows-static, /MT)
+      - name: Install PCL (x64-windows-static, /MT, no OpenMP)
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           .\vcpkg\vcpkg.exe install --triplet x64-windows-static `
+            --overlay-triplets=${{ github.workspace }}\triplets `
             --x-manifest-root=${{ github.workspace }} `
             --x-install-root=${{ github.workspace }}\vcpkg_installed `
             --clean-after-build
@@ -69,7 +71,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: vcpkg_installed
-          key: vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          key: vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
 
       # 二进制包：无论成败都保存——失败的 run 也积累了部分编译好的包 zip
       - name: Save binary-package cache
@@ -77,7 +79,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: vcpkg-bincache
-          key: vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+          key: vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
 
       - name: Configure (Release, manifest deps pre-installed)
         run: |
@@ -98,11 +100,13 @@ jobs:
           dumpbin /dependents $dll | Tee-Object deps.txt
           dumpbin /exports $dll | Tee-Object exports.txt
 
-          # 依赖红线：只许系统 DLL。静态 CRT（/MT）下不应出现 VCRUNTIME/MSVCP；
-          # PCL/Boost/FLANN 全静态链接，不应出现在 import 表
-          $text = Get-Content deps.txt -Raw
+          # 依赖红线：只检查 import 表中的 DLL 名，避免把 Dump of file 行里的
+          # 文件名 pcl_bridge.dll 误判为 pcl_ 依赖。
+          # 静态 CRT（/MT）下不应出现 VCRUNTIME/MSVCP/VCOMP；
+          # PCL/Boost/FLANN 全静态链接，不应出现在 import 表。
+          $imports = (Get-Content deps.txt | Where-Object { $_ -match '^\s+[A-Za-z0-9_.-]+\.dll\s*$' }) -join "`n"
           $forbidden = 'pcl_','boost_','flann','VCOMP','VCRUNTIME','MSVCP','CONCRT','vcomp','concrt'
-          $bad = $forbidden | Where-Object { $text -match [regex]::Escape($_) }
+          $bad = $forbidden | Where-Object { $imports -match [regex]::Escape($_) }
           if ($bad) {
             Write-Host "FORBIDDEN IMPORTS FOUND: $($bad -join ', ')"
             exit 1

@@ -29,6 +29,11 @@ endif()
 # search / sample_consensus / octree 是 PCL filters 的传递依赖，由 find_package 一并解析。
 find_package(PCL REQUIRED COMPONENTS common filters kdtree search sample_consensus octree)
 
+# PCLConfig 会把 MSVC 的 OpenMP::OpenMP_CXX 作为 filters 的可选依赖加进 PCL_LIBRARIES，
+# 即使 PCL 静态库已按 -DWITH_OPENMP=OFF 编译。MSVC 的 OpenMP 运行时只有动态
+# vcomp140.dll，链接它会破坏 /MT 自包含目标，因此显式移除。
+list(REMOVE_ITEM PCL_LIBRARIES OpenMP::OpenMP_CXX)
+
 add_library(pcl_bridge SHARED pcl_bridge.cpp)
 target_compile_definitions(pcl_bridge PRIVATE PCL_BRIDGE_BUILDING)
 target_include_directories(pcl_bridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
