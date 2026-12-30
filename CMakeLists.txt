@@ -17,6 +17,10 @@ endif()
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded\$<$<CONFIG:Debug>:Debug>")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /W3")
+    # vcpkg 编译的 PCL 静态库启用了 AVX（EIGEN_MAX_ALIGN_BYTES=32）：pcl/memory.h
+    # 要求消费方也启用 AVX，否则 C1189（对齐分配不匹配的编译期拒绝）。
+    # PCL 静态库本身已按 AVX 指令集编译，这里对齐并不引入新的 CPU 要求。
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /arch:AVX")
 endif()
 
 # 只取所需组件：common（基础点类型）、filters（半径/统计滤波）、kdtree（KdTreeFLANN）；
