@@ -1,0 +1,880 @@
+// pcl_bridge.cpp — 精简 PCL 桥接库实现（配合 pcl_bridge.h 的纯 C ABI）
+//
+// 只使用 PCL 的滤波与最近邻模块：pcl_filters / pcl_kdtree（及其依赖 pcl_common /
+// pcl_search / pcl_sample_consensus / pcl_octree）。不引入 IO、可视化（VTK）、
+// 特征、配准、曲面、GPU 与设备采集模块。
+//
+// 内存模型：
+//   * 所有入口由一把全局互斥锁串行化；池只复用容量（点云缓冲、有效点映射、
+//     保留索引、工作区），不按输入指针缓存任何跨运行数据。
+//   * 滤波结果句柄 / 打包缓冲 / KD-Tree 句柄都从池租借，用对应的 release 归还。
+//   * 结果句柄内部记录输入视图的指针值（不复制点数据）；调用方必须在释放句柄前
+//     保持输入矩阵内存有效。
+//
+// PCL 语义实测（1.15.0，见 README.md）：半径滤波邻点计数含自身、保留条件
+// k > min_neighbors；统计滤波均值统计 mean_k 个其他邻点、阈值边界为「等于保留」。
+// 本实现全部沿用 PCL 原生类，不做任何语义改写；点云 is_dense 恒为 true
+// （无效点已在整理阶段剔除），因此半径滤波走 PCL 的最近邻路径。
+
+#include "pcl_bridge.h"
+
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#include <pcl/filters/radius_outlier_removal.h>
+#include <pcl/filters/statistical_outlier_removal.h>
+#include <pcl/kdtree/kdtree_flann.h>
+
+#include <cmath>
+#include <functional>
+#include <cfloat>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <vector>
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 版本与错误文本
+// ---------------------------------------------------------------------------
+
+const int32_t kVersionMajor = 1;
+const int32_t kVersionMinor = 0;
+const int32_t kVersionPatch = 1;
+
+thread_local std::string tls_last_error;
+
+void SetError(const std::string& text)
+{
+    tls_last_error = text;
+}
+
+void ClearError()
+{
+    tls_last_error.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 有效点判定：任一分量非有限即无效（与 PointCloudData.IsValid 的扩展口径一致）
+// ---------------------------------------------------------------------------
+
+inline bool IsValidXYZ(float x, float y, float z)
+{
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+// ---------------------------------------------------------------------------
+// 视图读取：按行步长取第 pointIndex 个点（pointIndex = row * cols + col）
+// ---------------------------------------------------------------------------
+
+inline const float* CoordAt(const PclBridgeView& view, int64_t point_index)
+{
+    const int64_t row = point_index / view.cols;
+    const int64_t col = point_index % view.cols;
+    const float* base = view.coords + (row * (view.coord_step_bytes / 4)) + col * 3;
+    return base;
+}
+
+inline const float* NormalAt(const PclBridgeView& view, int64_t point_index)
+{
+    const int64_t row = point_index / view.cols;
+    const int64_t col = point_index % view.cols;
+    return view.normals + (row * (view.normal_step_bytes / 4)) + col * 3;
+}
+
+inline const unsigned char* ColorAt(const PclBridgeView& view, int64_t point_index)
+{
+    const int64_t row = point_index / view.cols;
+    const int64_t col = point_index % view.cols;
+    return view.colors + (row * view.color_step_bytes) + col * 3;
+}
+
+// 视图完整性与参数兜底校验（C# 封装层校验之后的双保险）。
+// 返回 PB_OK 或错误码；失败时已设置错误文本。
+int32_t ValidateView(const PclBridgeView* view)
+{
+    if (view == nullptr || view->coords == nullptr)
+    {
+        SetError("点云视图为空（坐标基址或视图指针是 NULL）");
+        return PB_ERR_NULL_POINTER;
+    }
+    if (view->rows <= 0 || view->cols <= 0)
+    {
+        SetError("点云视图形状非法（行列数必须为正）");
+        return PB_ERR_BAD_VIEW;
+    }
+    if (view->coord_step_bytes < view->cols * 12)
+    {
+        SetError("点云视图行步长小于列数×12 字节（CV_32FC3 行主序）");
+        return PB_ERR_BAD_VIEW;
+    }
+    if (view->normals != nullptr && view->normal_step_bytes < view->cols * 12)
+    {
+        SetError("法线行步长小于列数×12 字节（CV_32FC3）");
+        return PB_ERR_BAD_VIEW;
+    }
+    if (view->colors != nullptr && view->color_step_bytes < view->cols * 3)
+    {
+        SetError("颜色行步长小于列数×3 字节（CV_8UC3）");
+        return PB_ERR_BAD_VIEW;
+    }
+    return PB_OK;
+}
+
+// ---------------------------------------------------------------------------
+// 对象池：点云 + 索引缓冲 + 工作区，只复用容量
+// ---------------------------------------------------------------------------
+
+struct FilterWorkspace
+{
+    pcl::PointCloud<pcl::PointXYZ> cloud;   // 有效点（is_dense = true，N×1）
+    std::vector<int64_t> valid_index_map;   // 第 k 个有效点 → 输入视图扁平下标
+    pcl::Indices retained;                  // PCL 滤波输出的有效点序号
+    std::vector<int> nn_indices;            // 最近邻查询工作区
+    std::vector<float> nn_distances;        // 最近邻查询工作区
+};
+
+struct FilterResult
+{
+    const PclBridgeView* view;              // 指向调用方传入的视图（只存指针值）
+    FilterWorkspace* workspace;
+    std::vector<int64_t> retained_flat;     // 保留点 → 输入视图扁平下标
+    bool has_normals;
+    bool has_colors;
+};
+
+struct PackBuffer
+{
+    std::vector<float> f32;
+    std::vector<double> f64;
+    std::vector<unsigned char> u8;
+};
+
+struct TreeHandle
+{
+    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;   // 12→16 字节布局转换后的点云
+    pcl::KdTreeFLANN<pcl::PointXYZ> tree;
+};
+
+std::mutex g_mutex;
+std::vector<std::unique_ptr<FilterWorkspace>> g_filter_pool;
+std::vector<std::unique_ptr<FilterWorkspace>> g_filter_in_use;
+std::vector<std::unique_ptr<PackBuffer>> g_pack_pool;
+std::vector<std::unique_ptr<PackBuffer>> g_pack_in_use;
+std::vector<std::unique_ptr<TreeHandle>> g_tree_pool;
+std::vector<std::unique_ptr<TreeHandle>> g_tree_in_use;
+
+FilterWorkspace* AcquireWorkspace()
+{
+    if (!g_filter_pool.empty())
+    {
+        FilterWorkspace* item = g_filter_pool.back().get();
+        g_filter_in_use.push_back(std::move(g_filter_pool.back()));
+        g_filter_pool.pop_back();
+        return item;
+    }
+    g_filter_in_use.push_back(std::make_unique<FilterWorkspace>());
+    return g_filter_in_use.back().get();
+}
+
+void ReleaseWorkspace(FilterWorkspace* item)
+{
+    for (size_t i = 0; i < g_filter_in_use.size(); ++i)
+    {
+        if (g_filter_in_use[i].get() == item)
+        {
+            g_filter_pool.push_back(std::move(g_filter_in_use[i]));
+            g_filter_in_use.erase(g_filter_in_use.begin() + static_cast<long>(i));
+            return;
+        }
+    }
+}
+
+PackBuffer* AcquirePackBuffer()
+{
+    if (!g_pack_pool.empty())
+    {
+        PackBuffer* item = g_pack_pool.back().get();
+        g_pack_in_use.push_back(std::move(g_pack_pool.back()));
+        g_pack_pool.pop_back();
+        return item;
+    }
+    g_pack_in_use.push_back(std::make_unique<PackBuffer>());
+    return g_pack_in_use.back().get();
+}
+
+void ReleasePackBuffer(PackBuffer* item)
+{
+    for (size_t i = 0; i < g_pack_in_use.size(); ++i)
+    {
+        if (g_pack_in_use[i].get() == item)
+        {
+            g_pack_pool.push_back(std::move(g_pack_in_use[i]));
+            g_pack_in_use.erase(g_pack_in_use.begin() + static_cast<long>(i));
+            return;
+        }
+    }
+}
+
+TreeHandle* AcquireTree()
+{
+    if (!g_tree_pool.empty())
+    {
+        TreeHandle* item = g_tree_pool.back().get();
+        g_tree_in_use.push_back(std::move(g_tree_pool.back()));
+        g_tree_pool.pop_back();
+        return item;
+    }
+    g_tree_in_use.push_back(std::make_unique<TreeHandle>());
+    return g_tree_in_use.back().get();
+}
+
+void ReleaseTree(TreeHandle* item)
+{
+    for (size_t i = 0; i < g_tree_in_use.size(); ++i)
+    {
+        if (g_tree_in_use[i].get() == item)
+        {
+            g_tree_pool.push_back(std::move(g_tree_in_use[i]));
+            g_tree_in_use.erase(g_tree_in_use.begin() + static_cast<long>(i));
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 从输入视图整理有效点：填充池化点云 + 有效点映射。
+// 返回 PB_OK / PB_ERR_EMPTY（0 个有效点）。
+// ---------------------------------------------------------------------------
+
+int32_t GatherValidPoints(const PclBridgeView& view, FilterWorkspace& work)
+{
+    const int64_t total = view.rows * view.cols;
+    work.valid_index_map.clear();
+    work.valid_index_map.reserve(static_cast<size_t>(total));
+
+    work.cloud.clear();
+    work.cloud.is_dense = true; // 已剔除非有限点
+    work.cloud.reserve(static_cast<size_t>(total));
+
+    for (int64_t i = 0; i < total; ++i)
+    {
+        const float* p = CoordAt(view, i);
+        if (!IsValidXYZ(p[0], p[1], p[2]))
+            continue;
+        pcl::PointXYZ point;
+        point.x = p[0];
+        point.y = p[1];
+        point.z = p[2];
+        work.cloud.push_back(point);
+        work.valid_index_map.push_back(i);
+    }
+
+    work.cloud.width = static_cast<uint32_t>(work.cloud.size());
+    work.cloud.height = 1;
+
+    if (work.cloud.empty())
+    {
+        SetError("输入点云没有有效点（全部被 NaN/Inf 排除）");
+        return PB_ERR_EMPTY;
+    }
+    return PB_OK;
+}
+
+// ---------------------------------------------------------------------------
+// 两段式滤波的公共骨架：整理有效点 → 跑 PCL 滤波 → 保留索引映射回扁平下标
+// ---------------------------------------------------------------------------
+
+int32_t RunFilter(const PclBridgeView* view, int64_t max_valid_points,
+                  const std::function<void(pcl::PointCloud<pcl::PointXYZ>&,
+                                           pcl::Indices&)>& apply,
+                  void** result, int64_t* retained_count,
+                  const std::function<int32_t(const FilterWorkspace&)>& post_gather_check = nullptr)
+{
+    *result = nullptr;
+    const int32_t check = ValidateView(view);
+    if (check != PB_OK)
+        return check;
+    if (max_valid_points <= 0)
+    {
+        SetError("有效点数上限参数非法（必须为正数）");
+        return PB_ERR_BAD_PARAM;
+    }
+
+    FilterWorkspace* work = AcquireWorkspace();
+    const int32_t gathered = GatherValidPoints(*view, *work);
+    if (gathered != PB_OK)
+    {
+        ReleaseWorkspace(work);
+        return gathered;
+    }
+
+    if (static_cast<int64_t>(work->cloud.size()) > max_valid_points)
+    {
+        ReleaseWorkspace(work);
+        SetError("有效点数超过上限，请先用 93 号「点云采样」下采样");
+        return PB_ERR_TOO_LARGE;
+    }
+
+    if (post_gather_check != nullptr)
+    {
+        const int32_t post = post_gather_check(*work);
+        if (post != PB_OK)
+        {
+            ReleaseWorkspace(work);
+            return post;
+        }
+    }
+
+    try
+    {
+        apply(work->cloud, work->retained);
+    }
+    catch (const std::exception& ex)
+    {
+        ReleaseWorkspace(work);
+        SetError(std::string("PCL 滤波内部异常：") + ex.what());
+        return PB_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        ReleaseWorkspace(work);
+        SetError("PCL 滤波内部异常（未知错误）");
+        return PB_ERR_INTERNAL;
+    }
+
+    FilterResult* handle = new (std::nothrow) FilterResult();
+    if (handle == nullptr)
+    {
+        ReleaseWorkspace(work);
+        SetError("结果句柄内存分配失败");
+        return PB_ERR_INTERNAL;
+    }
+    handle->view = view;
+    handle->workspace = work;
+    handle->has_normals = view->normals != nullptr;
+    handle->has_colors = view->colors != nullptr;
+
+    const size_t kept = work->retained.size();
+    handle->retained_flat.resize(kept);
+    for (size_t i = 0; i < kept; ++i)
+        handle->retained_flat[i] = work->valid_index_map[static_cast<size_t>(work->retained[i])];
+
+    *result = handle;
+    if (retained_count != nullptr)
+        *retained_count = static_cast<int64_t>(kept);
+    return PB_OK;
+}
+
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// 版本与探测
+// ---------------------------------------------------------------------------
+
+PB_API int32_t pb_version(void)
+{
+    return (PCL_BRIDGE_ABI_VERSION << 24) | (kVersionMajor << 16)
+         | (kVersionMinor << 8) | kVersionPatch;
+}
+
+PB_API int32_t pb_abi_version(void)
+{
+    return PCL_BRIDGE_ABI_VERSION;
+}
+
+PB_API int32_t pb_is_available(void)
+{
+    return 1;
+}
+
+PB_API int32_t pb_last_error(char* buffer, int32_t capacity)
+{
+    const char* text = tls_last_error.c_str();
+    const int32_t length = static_cast<int32_t>(tls_last_error.size());
+    if (buffer != nullptr && capacity > 0)
+    {
+        const int32_t copy = capacity - 1 < length ? capacity - 1 : length;
+        if (copy > 0)
+            std::memcpy(buffer, text, static_cast<size_t>(copy));
+        buffer[copy < 0 ? 0 : copy] = '\0';
+    }
+    return length;
+}
+
+// ---------------------------------------------------------------------------
+// 两段式滤波
+// ---------------------------------------------------------------------------
+
+PB_API int32_t pb_filter_radius(const PclBridgeView* view, double radius, int32_t min_neighbors,
+                                int64_t max_valid_points, void** result, int64_t* retained_count)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (!(radius > 0.0) || !std::isfinite(radius))
+        {
+            SetError("半径参数非法（必须大于 0 且为有限数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        if (min_neighbors < 1)
+        {
+            SetError("最少邻点数参数非法（至少为 1）");
+            return PB_ERR_BAD_PARAM;
+        }
+        return RunFilter(view, max_valid_points,
+                         [radius, min_neighbors](pcl::PointCloud<pcl::PointXYZ>& cloud,
+                                                 pcl::Indices& retained)
+                         {
+                             pcl::RadiusOutlierRemoval<pcl::PointXYZ> filter;
+                             filter.setInputCloud(pcl::PointCloud<pcl::PointXYZ>::Ptr(&cloud,
+                                                                                       [](pcl::PointCloud<pcl::PointXYZ>*) {}));
+                             filter.setRadiusSearch(radius);
+                             filter.setMinNeighborsInRadius(min_neighbors);
+                             filter.filter(retained);
+                         },
+                         result, retained_count);
+    }
+    catch (...)
+    {
+        SetError("半径滤波发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_filter_statistical(const PclBridgeView* view, int32_t mean_k, double stddev_mul,
+                                     int64_t max_valid_points, void** result, int64_t* retained_count)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (mean_k < 2)
+        {
+            SetError("统计邻域点数参数非法（至少为 2）");
+            return PB_ERR_BAD_PARAM;
+        }
+        if (!(stddev_mul > 0.0) || !std::isfinite(stddev_mul))
+        {
+            SetError("标准差倍数参数非法（必须大于 0 且为有限数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        const int32_t check = ValidateView(view);
+        if (check != PB_OK)
+            return check;
+        if (max_valid_points <= 0)
+        {
+            SetError("有效点数上限参数非法（必须为正数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        // 邻域点数必须小于输入有效点数：PCL 查 mean_k+1 个最近邻（含查询点自身），
+        // 点数不足时 nn_dists 长度会小于 mean_k+1，均值分母随之改变，语义就不再固定。
+        // 校验放在 RunFilter 整理完有效点之后（post_gather_check），不做二次扫描
+        auto post_check = [mean_k](const FilterWorkspace& work) -> int32_t {
+            if (static_cast<int64_t>(work.cloud.size()) <= mean_k)
+            {
+                SetError("统计邻域点数必须小于输入有效点数（当前有效点数 "
+                         + std::to_string(work.cloud.size()) + "）");
+                return PB_ERR_BAD_PARAM;
+            }
+            return PB_OK;
+        };
+
+        return RunFilter(view, max_valid_points,
+                         [mean_k, stddev_mul](pcl::PointCloud<pcl::PointXYZ>& cloud,
+                                              pcl::Indices& retained)
+                         {
+                             pcl::StatisticalOutlierRemoval<pcl::PointXYZ> filter;
+                             filter.setInputCloud(pcl::PointCloud<pcl::PointXYZ>::Ptr(&cloud,
+                                                                                       [](pcl::PointCloud<pcl::PointXYZ>*) {}));
+                             filter.setMeanK(mean_k);
+                             filter.setStddevMulThresh(stddev_mul);
+                             filter.filter(retained);
+                         },
+                         result, retained_count, post_check);
+    }
+    catch (...)
+    {
+        SetError("统计滤波发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_result_write(const void* result, const PclBridgeOutView* out)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (result == nullptr || out == nullptr || out->coords == nullptr)
+        {
+            SetError("写回接口的句柄或输出视图为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        const FilterResult* handle = static_cast<const FilterResult*>(result);
+        const PclBridgeView& view = *handle->view;
+        if (handle->has_normals && out->normals == nullptr)
+        {
+            SetError("输入点云带法线，输出缓冲必须提供法线矩阵");
+            return PB_ERR_BAD_VIEW;
+        }
+        if (handle->has_colors && out->colors == nullptr)
+        {
+            SetError("输入点云带颜色，输出缓冲必须提供颜色矩阵");
+            return PB_ERR_BAD_VIEW;
+        }
+        const int64_t count = static_cast<int64_t>(handle->retained_flat.size());
+        // 输出契约：缓冲按点连续（N×1 的 Mat 连续分配时满足），写回占用前 count 个点位置；
+        // step 字段按"每行一个点"的行步长传（CV_32FC3 = 12、CV_8UC3 = 3），只做下限防呆
+        if (out->coord_step_bytes < 12
+            || (out->normals != nullptr && out->normal_step_bytes < 12)
+            || (out->colors != nullptr && out->color_step_bytes < 3))
+        {
+            SetError("输出缓冲的行步长小于单个点所需的字节数");
+            return PB_ERR_BAD_VIEW;
+        }
+
+        float* dst_p = out->coords;
+        float* dst_n = out->normals;
+        unsigned char* dst_c = out->colors;
+        for (int64_t i = 0; i < count; ++i)
+        {
+            const int64_t src = handle->retained_flat[static_cast<size_t>(i)];
+            const float* p = CoordAt(view, src);
+            const int64_t o = i * 3;
+            dst_p[o] = p[0];
+            dst_p[o + 1] = p[1];
+            dst_p[o + 2] = p[2];
+            if (dst_n != nullptr)
+            {
+                const float* n = NormalAt(view, src);
+                dst_n[o] = n[0];
+                dst_n[o + 1] = n[1];
+                dst_n[o + 2] = n[2];
+            }
+            if (dst_c != nullptr)
+            {
+                const unsigned char* c = ColorAt(view, src);
+                dst_c[o] = c[0];
+                dst_c[o + 1] = c[1];
+                dst_c[o + 2] = c[2];
+            }
+        }
+        return PB_OK;
+    }
+    catch (...)
+    {
+        SetError("滤波结果写回发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API void pb_result_release(void* result)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (result == nullptr)
+        return;
+    FilterResult* handle = static_cast<FilterResult*>(result);
+    ReleaseWorkspace(handle->workspace);
+    delete handle;
+}
+
+PB_API int32_t pb_pack_coords_f32(const PclBridgeView* view, int64_t max_valid_points,
+                                  const float** ptr, int64_t* count, void** buffer)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (ptr == nullptr || count == nullptr || buffer == nullptr)
+        {
+            SetError("打包接口的出参指针为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        const int32_t check = ValidateView(view);
+        if (check != PB_OK)
+            return check;
+        if (max_valid_points <= 0)
+        {
+            SetError("有效点数上限参数非法（必须为正数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        const int64_t total = view->rows * view->cols;
+        const size_t reserve = static_cast<size_t>(total > max_valid_points ? max_valid_points : total);
+        PackBuffer* pack = AcquirePackBuffer();
+        pack->f32.clear();
+        pack->f32.reserve(reserve * 3);
+        int64_t valid = 0;
+        for (int64_t i = 0; i < total; ++i)
+        {
+            const float* p = CoordAt(*view, i);
+            if (!IsValidXYZ(p[0], p[1], p[2]))
+                continue;
+            if (valid >= max_valid_points)
+            {
+                ReleasePackBuffer(pack);
+                SetError("有效点数超过上限，请先用 93 号「点云采样」下采样");
+                return PB_ERR_TOO_LARGE;
+            }
+            pack->f32.push_back(p[0]);
+            pack->f32.push_back(p[1]);
+            pack->f32.push_back(p[2]);
+            ++valid;
+        }
+        *ptr = pack->f32.data();
+        *count = valid;
+        *buffer = pack;
+        return PB_OK;
+    }
+    catch (...)
+    {
+        SetError("坐标打包发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_pack_coords_f64(const PclBridgeView* view, int64_t max_valid_points,
+                                  const double** ptr, int64_t* count, void** buffer)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (ptr == nullptr || count == nullptr || buffer == nullptr)
+        {
+            SetError("打包接口的出参指针为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        const int32_t check = ValidateView(view);
+        if (check != PB_OK)
+            return check;
+        if (max_valid_points <= 0)
+        {
+            SetError("有效点数上限参数非法（必须为正数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        const int64_t total = view->rows * view->cols;
+        const size_t reserve = static_cast<size_t>(total > max_valid_points ? max_valid_points : total);
+        PackBuffer* pack = AcquirePackBuffer();
+        pack->f64.clear();
+        pack->f64.reserve(reserve * 3);
+        int64_t valid = 0;
+        for (int64_t i = 0; i < total; ++i)
+        {
+            const float* p = CoordAt(*view, i);
+            if (!IsValidXYZ(p[0], p[1], p[2]))
+                continue;
+            if (valid >= max_valid_points)
+            {
+                ReleasePackBuffer(pack);
+                SetError("有效点数超过上限，请先用 93 号「点云采样」下采样");
+                return PB_ERR_TOO_LARGE;
+            }
+            pack->f64.push_back(static_cast<double>(p[0]));
+            pack->f64.push_back(static_cast<double>(p[1]));
+            pack->f64.push_back(static_cast<double>(p[2]));
+            ++valid;
+        }
+        *ptr = pack->f64.data();
+        *count = valid;
+        *buffer = pack;
+        return PB_OK;
+    }
+    catch (...)
+    {
+        SetError("坐标打包发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_pack_colors_u8(const PclBridgeView* view, int64_t max_valid_points,
+                                 const unsigned char** ptr, int64_t* count, void** buffer)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (ptr == nullptr || count == nullptr || buffer == nullptr)
+        {
+            SetError("打包接口的出参指针为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        if (view->colors == nullptr)
+        {
+            SetError("点云视图不带颜色矩阵，无法打包颜色");
+            return PB_ERR_BAD_VIEW;
+        }
+        const int32_t check = ValidateView(view);
+        if (check != PB_OK)
+            return check;
+        if (max_valid_points <= 0)
+        {
+            SetError("有效点数上限参数非法（必须为正数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        const int64_t total = view->rows * view->cols;
+        const size_t reserve = static_cast<size_t>(total > max_valid_points ? max_valid_points : total);
+        PackBuffer* pack = AcquirePackBuffer();
+        pack->u8.clear();
+        pack->u8.reserve(reserve * 3);
+        int64_t valid = 0;
+        for (int64_t i = 0; i < total; ++i)
+        {
+            const float* p = CoordAt(*view, i);
+            if (!IsValidXYZ(p[0], p[1], p[2]))
+                continue;
+            if (valid >= max_valid_points)
+            {
+                ReleasePackBuffer(pack);
+                SetError("有效点数超过上限，请先用 93 号「点云采样」下采样");
+                return PB_ERR_TOO_LARGE;
+            }
+            const unsigned char* c = ColorAt(*view, i);
+            pack->u8.push_back(c[0]);
+            pack->u8.push_back(c[1]);
+            pack->u8.push_back(c[2]);
+            ++valid;
+        }
+        *ptr = pack->u8.data();
+        *count = valid;
+        *buffer = pack;
+        return PB_OK;
+    }
+    catch (...)
+    {
+        SetError("颜色打包发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API void pb_buffer_release(void* buffer)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (buffer == nullptr)
+        return;
+    ReleasePackBuffer(static_cast<PackBuffer*>(buffer));
+}
+
+// ---------------------------------------------------------------------------
+// KD-Tree 批量最近邻
+// ---------------------------------------------------------------------------
+
+PB_API int32_t pb_kdtree_create(const float* xyz, int64_t count, void** tree)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (xyz == nullptr || tree == nullptr)
+        {
+            SetError("KD-Tree 创建接口的入参为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        if (count <= 0)
+        {
+            SetError("KD-Tree 创建接口的点数非法（必须为正数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        TreeHandle* handle = AcquireTree();
+        handle->cloud.reset(new pcl::PointCloud<pcl::PointXYZ>());
+        handle->cloud->resize(static_cast<size_t>(count));
+        handle->cloud->is_dense = true;
+        handle->cloud->width = static_cast<uint32_t>(count);
+        handle->cloud->height = 1;
+        for (int64_t i = 0; i < count; ++i)
+        {
+            const int64_t o = i * 3;
+            (*handle->cloud)[static_cast<size_t>(i)].x = xyz[o];
+            (*handle->cloud)[static_cast<size_t>(i)].y = xyz[o + 1];
+            (*handle->cloud)[static_cast<size_t>(i)].z = xyz[o + 2];
+        }
+        handle->tree.setInputCloud(handle->cloud);
+        *tree = handle;
+        return PB_OK;
+    }
+    catch (const std::exception& ex)
+    {
+        SetError(std::string("KD-Tree 构建失败：") + ex.what());
+        return PB_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        SetError("KD-Tree 构建失败（未知错误）");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_kdtree_query_batch(void* tree, const float* queries, int64_t query_count,
+                                     int32_t k, int32_t* out_indices, float* out_sqdist)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (tree == nullptr || queries == nullptr || out_indices == nullptr || out_sqdist == nullptr)
+        {
+            SetError("KD-Tree 查询接口的入参为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        if (query_count <= 0 || k <= 0)
+        {
+            SetError("KD-Tree 查询接口的点数或 k 非法（必须为正数）");
+            return PB_ERR_BAD_PARAM;
+        }
+        TreeHandle* handle = static_cast<TreeHandle*>(tree);
+        const int64_t slots = query_count * static_cast<int64_t>(k);
+        // 查询结果先填满"未找到"哨兵，部分查询失败时剩余槽位保持哨兵
+        for (int64_t i = 0; i < slots; ++i)
+        {
+            out_indices[i] = -1;
+            out_sqdist[i] = FLT_MAX;
+        }
+        std::vector<int> indices(static_cast<size_t>(k), -1);
+        std::vector<float> distances(static_cast<size_t>(k), 0.0f);
+        int64_t slot = 0;
+        for (int64_t i = 0; i < query_count; ++i)
+        {
+            const int64_t o = i * 3;
+            pcl::PointXYZ query;
+            query.x = queries[o];
+            query.y = queries[o + 1];
+            query.z = queries[o + 2];
+            if (!IsValidXYZ(query.x, query.y, query.z))
+            {
+                slot += k; // 哨兵已填
+                continue;
+            }
+            size_t found = handle->tree.nearestKSearch(query, static_cast<unsigned int>(k),
+                                                       indices, distances);
+            for (size_t j = 0; j < static_cast<size_t>(k); ++j)
+            {
+                out_indices[slot] = j < found ? indices[j] : -1;
+                out_sqdist[slot] = j < found ? distances[j] : FLT_MAX;
+                ++slot;
+            }
+        }
+        return PB_OK;
+    }
+    catch (const std::exception& ex)
+    {
+        SetError(std::string("KD-Tree 批量查询失败：") + ex.what());
+        return PB_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        SetError("KD-Tree 批量查询失败（未知错误）");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API void pb_kdtree_release(void* tree)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (tree == nullptr)
+        return;
+    ReleaseTree(static_cast<TreeHandle*>(tree));
+}

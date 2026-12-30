@@ -1,0 +1,9 @@
+{
+  "name": "pcl-bridge",
+  "version-string": "1.0.1",
+  "description": "Minimal PCL bridge DLL (plain C ABI) for Robot Vision++ point cloud filter tool; built with MSVC static CRT against vcpkg static PCL.",
+  "builtin-baseline": "ef7dbf94b9198bc58f45951adcf1f041fcbc5ea0",
+  "dependencies": [
+    "pcl"
+  ]
+}

@@ -1,0 +1,112 @@
+name: Build pcl_bridge.dll
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-bincache
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 让 dumpbin 进 PATH（依赖检查用）；CMake 用 VS 生成器自己找 MSVC
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Checkout pinned vcpkg
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 2025.06.13
+          path: vcpkg
+
+      - name: Bootstrap vcpkg
+        run: .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-bincache
+          key: vcpkg-x86ws-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-x86ws-
+
+      - name: Install PCL (x86-windows-static, /MT)
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          .\vcpkg\vcpkg.exe install --triplet x86-windows-static `
+            --x-manifest-root=${{ github.workspace }} `
+            --x-install-root=${{ github.workspace }}\vcpkg_installed `
+            --clean-after-build
+          .\vcpkg\vcpkg.exe list | Out-File -Encoding utf8 versions.txt
+
+      - name: Configure (Release, manifest deps pre-installed)
+        run: |
+          cmake -S . -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\vcpkg\scripts\buildsystems\vcpkg.cmake `
+            -DVCPKG_TARGET_TRIPLET=x86-windows-static `
+            -DVCPKG_MANIFEST_MODE=OFF `
+            -DVCPKG_INSTALLED_DIR=${{ github.workspace }}\vcpkg_installed
+
+      - name: Build
+        run: cmake --build build --config Release -- /m /v:m
+
+      - name: Verify exports and dependencies
+        run: |
+          $dll = 'build\Release\pcl_bridge.dll'
+          if (-not (Test-Path $dll)) { Write-Host "DLL not found"; exit 1 }
+
+          dumpbin /dependents $dll | Tee-Object deps.txt
+          dumpbin /exports $dll | Tee-Object exports.txt
+
+          # 依赖红线：只许系统 DLL。静态 CRT（/MT）下不应出现 VCRUNTIME/MSVCP；
+          # PCL/Boost/FLANN 全静态链接，不应出现在 import 表
+          $text = Get-Content deps.txt -Raw
+          $forbidden = 'pcl_','boost_','flann','VCOMP','VCRUNTIME','MSVCP','CONCRT','vcomp','concrt'
+          $bad = $forbidden | Where-Object { $text -match [regex]::Escape($_) }
+          if ($bad) {
+            Write-Host "FORBIDDEN IMPORTS FOUND: $($bad -join ', ')"
+            exit 1
+          }
+
+          # 导出完整性：C ABI 入口一个都不能少
+          $exports = Get-Content exports.txt -Raw
+          $required = 'pb_version','pb_abi_version','pb_is_available','pb_last_error',
+                      'pb_filter_radius','pb_filter_statistical','pb_result_write','pb_result_release',
+                      'pb_pack_coords_f32','pb_pack_coords_f64','pb_pack_colors_u8','pb_buffer_release',
+                      'pb_kdtree_create','pb_kdtree_query_batch','pb_kdtree_release'
+          $missing = $required | Where-Object { $exports -notmatch [regex]::Escape($_) }
+          if ($missing) {
+            Write-Host "MISSING EXPORTS: $($missing -join ', ')"
+            exit 1
+          }
+
+          $depsList = (Get-Content deps.txt | Where-Object { $_ -match '\.dll' }) -join "`n"
+          Add-Content $env:GITHUB_STEP_SUMMARY "## pcl_bridge.dll build report`n`n### Imports`n```n$depsList`n````n### Exports`n```n$((Get-Content exports.txt | Select-String 'pb_') -join "`n")`n```"
+          Write-Host "VERIFY_OK"
+
+      - name: Show resolved versions
+        run: Get-Content versions.txt | Write-Host
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcl_bridge-win-x64
+          path: |
+            build/Release/pcl_bridge.dll
+            deps.txt
+            exports.txt
+            versions.txt
+          if-no-files-found: error
+          retention-days: 30
