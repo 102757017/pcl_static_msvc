@@ -142,14 +142,16 @@ jobs:
           }
 
           # AVX2 与 Eigen 对齐 ABI 一致性：triplet 与桥接侧必须都按 /arch:AVX2 编译
-          # CMakeLists.txt 的 set() 只改目录作用域变量、不写回 CMakeCache，
-          # 实际编译命令行在 VS 生成的 vcxproj 中。
-          $vcxproj = Get-Content build\pcl_bridge.vcxproj -Raw
-          if ($vcxproj -notmatch '/arch:AVX2') {
-            Write-Host "AVX2 NOT ENABLED IN pcl_bridge COMPILE OPTIONS"
+          # CMakeLists.txt 已把实际生效的 CMAKE_CXX_FLAGS 落盘，避免依赖生成器文件布局
+          $cxxFlags = Get-Content build\pcl_bridge_cxx_flags.txt -Raw
+          if ($cxxFlags -notmatch '/arch:AVX2') {
+            Write-Host "AVX2 NOT ENABLED IN pcl_bridge COMPILE OPTIONS: $cxxFlags"
             exit 1
           }
           $pclConfig = Get-ChildItem -Path vcpkg_installed\x64-windows-static\include -Recurse -Filter pcl_config.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pclConfig) {
+            $pclConfig = Get-ChildItem -Path vcpkg_installed -Recurse -Filter pcl_config.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
           if (-not $pclConfig) {
             Write-Host "pcl_config.h NOT FOUND"
             exit 1

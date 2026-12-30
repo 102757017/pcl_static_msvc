@@ -23,6 +23,8 @@ if(MSVC)
     # 会因跨库边界对齐分配器不匹配而报 C1189。
     # 注意：产物要求目标 CPU 支持 AVX2。
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /W3 /arch:AVX2")
+    # 落盘实际生效的编译选项，供 CI Verify 步骤核对 AVX2 ABI 一致性
+    file(WRITE "${CMAKE_BINARY_DIR}/pcl_bridge_cxx_flags.txt" "${CMAKE_CXX_FLAGS}")
 endif()
 
 # 只取所需组件：common（基础点类型）、filters（半径/统计滤波）、kdtree（KdTreeFLANN）；
