@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -34,12 +34,17 @@ jobs:
       - name: Bootstrap vcpkg
         run: .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
 
-      - name: Cache vcpkg binary packages
-        uses: actions/cache@v4
+      # 快照策略：vcpkg 二进制包 + 已安装树两层缓存，失败重跑从快照恢复，
+      # 只有 vcpkg.json 变化才触发增量重编
+      - name: Restore vcpkg caches
+        uses: actions/cache/restore@v4
         with:
-          path: vcpkg-bincache
-          key: vcpkg-x64ws-${{ hashFiles('vcpkg.json') }}
+          path: |
+            vcpkg-bincache
+            vcpkg_installed
+          key: vcpkg-x64ws-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
           restore-keys: |
+            vcpkg-x64ws-${{ hashFiles('vcpkg.json') }}-
             vcpkg-x64ws-
 
       - name: Install PCL (x64-windows-static, /MT)
@@ -50,6 +55,22 @@ jobs:
             --x-install-root=${{ github.workspace }}\vcpkg_installed `
             --clean-after-build
           .\vcpkg\vcpkg.exe list | Out-File -Encoding utf8 versions.txt
+
+      # 已安装树：install 成功即保存（Build 失败时也已在手，下次直接命中跳过安装）
+      - name: Save installed-tree cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg_installed
+          key: vcpkg-x64ws-installed-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
+
+      # 二进制包：无论成败都保存——失败的 run 也积累了部分编译好的包 zip
+      - name: Save binary-package cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-bincache
+          key: vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
 
       - name: Configure (Release, manifest deps pre-installed)
         run: |
