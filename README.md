@@ -23,7 +23,14 @@ MSVC 的 OpenMP 运行时只有动态 `vcomp140.dll`，与 `/MT` 单文件自包
 因此通过 `triplets/x64-windows-static.cmake` 给 vcpkg 注入 `-DWITH_OPENMP=OFF`
 重新编译 PCL，并在 CMake 侧移除 `OpenMP::OpenMP_CXX`；并行改由 `pcl_bridge.cpp`
 用 C++17 `std::thread` 按块执行，覆盖半径滤波、统计滤波与批量 KD-Tree 查询，
-只依赖 `KERNEL32.dll`。Actions 使用 vcpkg 已安装树 + 二进制包两层快照缓存，
+只依赖 `KERNEL32.dll`。
+
+同一 triplet 还为 C/CXX 统一注入 `/arch:AVX2`，`CMakeLists.txt` 同步开启，
+使 PCL 1.15.0 的 `pcl_config.h` 生成
+`PCL_USES_EIGEN_HANDMADE_ALIGNED_MALLOC=1`（Eigen 32 字节对齐），与消费方 ABI
+一致；**产物要求目标 CPU 支持 AVX2**。CI 的 `Verify` 步骤会校验该一致性。
+
+Actions 使用 vcpkg 已安装树 + 二进制包两层快照缓存，
 仅 `vcpkg.json` / `triplets/**` 变化时才触发依赖重编。
 
 ## 文件说明
@@ -35,7 +42,7 @@ MSVC 的 OpenMP 运行时只有动态 `vcomp140.dll`，与 `/MT` 单文件自包
 | `probe/pcl_bridge_probe.cpp` | 语义探针（Linux 已实测 `PROBE_ALL_OK`，Windows 可选编译） |
 | `CMakeLists.txt` | 静态运行时 + 只链所需 PCL 组件 + 移除 OpenMP 链接项 |
 | `vcpkg.json` | manifest（builtin-baseline 固定 vcpkg 2025.06.13；PCL 解析为 1.15.x） |
-| `triplets/x64-windows-static.cmake` | 自定义 triplet：静态 CRT + `-DWITH_OPENMP=OFF` |
+| `triplets/x64-windows-static.cmake` | 自定义 triplet：静态 CRT + `/arch:AVX2` + `-DWITH_OPENMP=OFF` |
 | `tests/parallel_check.cpp` | Windows CI 大数据量并行语义校验（暴力参考比对） |
 | `.github/workflows/build.yml` | CI：快照恢复 → 安装静态 PCL → CMake 构建 → 语义校验 → dumpbin 验证 → artifact |
 

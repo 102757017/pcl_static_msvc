@@ -16,13 +16,13 @@ endif()
 # Windows：静态 CRT（/MT），配合 vcpkg x64-windows-static 的静态 PCL 实现自包含
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded\$<$<CONFIG:Debug>:Debug>")
-    # 消费方必须与 vcpkg 静态 PCL 的 Eigen 对齐配置保持一致。
-    # vcpkg x64-windows-static 的 PCL 1.15.0 未启用 AVX：pcl_config.h 里
-    # PCL_USES_EIGEN_HANDMADE_ALIGNED_MALLOC=0（EIGEN_DEFAULT_ALIGN_BYTES=16，
-    # 使用系统 malloc 的 16 字节对齐）。若这里加 /arch:AVX，Eigen 会切到
-    # 32 字节对齐与 handmade_aligned_malloc，触发 pcl/memory.h 的 C1189
-    # 编译期拒绝（跨库边界的对齐分配器不匹配）。
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /W3")
+    # 消费方必须与 vcpkg 静态 PCL 的 Eigen 对齐配置保持一致：
+    # 自定义 triplet 已统一注入 /arch:AVX2，PCL 1.15.0 的 pcl_config.h 里
+    # PCL_USES_EIGEN_HANDMADE_ALIGNED_MALLOC=1（Eigen 32 字节对齐 +
+    # handmade_aligned_malloc）。这里同步 /arch:AVX2，否则 pcl/memory.h
+    # 会因跨库边界对齐分配器不匹配而报 C1189。
+    # 注意：产物要求目标 CPU 支持 AVX2。
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc /W3 /arch:AVX2")
 endif()
 
 # 只取所需组件：common（基础点类型）、filters（半径/统计滤波）、kdtree（KdTreeFLANN）；

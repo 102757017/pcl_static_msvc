@@ -35,7 +35,7 @@ jobs:
         run: .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
 
       # 快照策略：vcpkg 二进制包 + 已安装树两层缓存，失败重跑从快照恢复，
-      # 只有 vcpkg.json 变化才触发增量重编。
+      # 只有 vcpkg.json / triplets/** 变化才触发依赖重编。
       # actions/cache 的 version 由 path 决定，restore/save 两侧 path 必须一致，
       # 因此按目录拆成两个 restore 步骤。
       # 缓存键纳入自定义 triplet：关闭 OpenMP 后 abi 全部变化，避免恢复到旧 OpenMP 构建
@@ -55,7 +55,7 @@ jobs:
           restore-keys: |
             vcpkg-x64ws-bincache-${{ hashFiles('vcpkg.json', 'triplets/**') }}-
 
-      - name: Install PCL (x64-windows-static, /MT, no OpenMP)
+      - name: Install PCL (x64-windows-static, /MT, AVX2, no OpenMP)
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           .\vcpkg\vcpkg.exe install --triplet x64-windows-static `
@@ -140,6 +140,19 @@ jobs:
             Write-Host "MISSING EXPORTS: $($missing -join ', ')"
             exit 1
           }
+
+          # AVX2 与 Eigen 对齐 ABI 一致性：triplet 与桥接侧必须都按 /arch:AVX2 编译
+          $cache = Get-Content build\CMakeCache.txt -Raw
+          if ($cache -notmatch 'CMAKE_CXX_FLAGS[^\r\n]*/arch:AVX2') {
+            Write-Host "AVX2 NOT ENABLED IN CMAKE CXX FLAGS"
+            exit 1
+          }
+          $pclConfig = Get-ChildItem -Path vcpkg_installed\x64-windows-static\include -Recurse -Filter pcl_config.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pclConfig -or (Get-Content $pclConfig.FullName -Raw) -notmatch 'PCL_USES_EIGEN_HANDMADE_ALIGNED_MALLOC\s+1') {
+            Write-Host "PCL EIGEN 32-BYTE ALIGNMENT (AVX2) NOT CONFIRMED"
+            exit 1
+          }
+          Write-Host "AVX2_ABI_OK"
 
           $depsList = (Get-Content deps.txt | Where-Object { $_ -match '\.dll' }) -join "`n"
           $exportLines = (Get-Content exports.txt | Select-String 'pb_') -join "`n"
