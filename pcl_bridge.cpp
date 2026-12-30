@@ -13,8 +13,13 @@
 //
 // PCL 语义实测（1.15.0，见 README.md）：半径滤波邻点计数含自身、保留条件
 // k > min_neighbors；统计滤波均值统计 mean_k 个其他邻点、阈值边界为「等于保留」。
-// 本实现全部沿用 PCL 原生类，不做任何语义改写；点云 is_dense 恒为 true
+// 并行化沿用 PCL 1.15.0 的算术与阈值边界逐位一致，点云 is_dense 恒为 true
 // （无效点已在整理阶段剔除），因此半径滤波走 PCL 的最近邻路径。
+//
+// 并行策略：MSVC 的 OpenMP 运行时只有动态 vcomp140.dll，与 /MT 单文件自包含
+// 目标冲突，故 PCL 以 -DWITH_OPENMP=OFF 编译；桥接层改用 C++17 std::thread
+// 自行按块并行，既覆盖半径滤波，也覆盖 PCL 原生串行的统计滤波与批量 KD-Tree
+// 查询，且静态 CRT 下只依赖 KERNEL32.dll。
 
 #include "pcl_bridge.h"
 
@@ -24,7 +29,11 @@
 #include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/kdtree/kdtree_flann.h>
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <cfloat>
 #include <cstring>
@@ -32,6 +41,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -368,6 +378,136 @@ int32_t RunFilter(const PclBridgeView* view, int64_t max_valid_points,
     return PB_OK;
 }
 
+// ---------------------------------------------------------------------------
+// 桥接层并行执行器（std::thread + 静态 CRT，不引入 vcomp140.dll）
+// ---------------------------------------------------------------------------
+
+constexpr int64_t kParallelMinPoints = 512;   // 低于此规模串行，避免建线程开销
+constexpr int kParallelMaxThreads = 16;        // 防止高核数机器过度订阅
+
+int ParallelThreadCount()
+{
+    const unsigned int hw = std::thread::hardware_concurrency();
+    int n = hw > 0 ? static_cast<int>(hw) : 1;
+    return std::min(n, kParallelMaxThreads);
+}
+
+// 把 [0, count) 按连续块分给若干工作线程；每块写各自不相交的输出区间，
+// 因此输出顺序与串行版本完全一致。工作线程异常原样抛回调用线程。
+void ParallelFor(int64_t count, const std::function<void(int64_t, int64_t)>& body)
+{
+    const int threads = std::min(ParallelThreadCount(),
+                                 static_cast<int>((count + kParallelMinPoints - 1) / kParallelMinPoints));
+    if (threads <= 1)
+    {
+        body(0, count);
+        return;
+    }
+    std::vector<std::thread> workers;
+    std::vector<std::exception_ptr> errors(static_cast<size_t>(threads));
+    workers.reserve(static_cast<size_t>(threads));
+    for (int t = 0; t < threads; ++t)
+    {
+        const int64_t begin = (count * t) / threads;
+        const int64_t end = (count * (t + 1)) / threads;
+        workers.emplace_back([&, t, begin, end]()
+                             {
+                                 try { body(begin, end); }
+                                 catch (...) { errors[static_cast<size_t>(t)] = std::current_exception(); }
+                             });
+    }
+    for (auto& worker : workers)
+        worker.join();
+    for (const auto& err : errors)
+        if (err)
+            std::rethrow_exception(err);
+}
+
+// 与 PCL 1.15.0 RadiusOutlierRemoval::applyFilterIndices 的 is_dense 分支等价：
+// mean_k = min_neighbors + 1，nn_dists_max = radius²，保留条件 nn_dists[k-1] <= radius²。
+void ParallelRadiusFilter(pcl::PointCloud<pcl::PointXYZ>& cloud, double radius,
+                          int32_t min_neighbors, pcl::Indices& retained)
+{
+    const int64_t n = static_cast<int64_t>(cloud.size());
+    const int mean_k = min_neighbors + 1;
+    const double nn_dists_max = radius * radius;
+    pcl::PointCloud<pcl::PointXYZ>::Ptr non_owning(&cloud,
+                                                    [](pcl::PointCloud<pcl::PointXYZ>*) {});
+    pcl::KdTreeFLANN<pcl::PointXYZ> tree;
+    tree.setInputCloud(non_owning);
+
+    std::vector<uint8_t> to_keep(static_cast<size_t>(n), 1);
+    ParallelFor(n, [&](int64_t begin, int64_t end)
+                {
+                    pcl::Indices nn_indices(static_cast<size_t>(mean_k));
+                    std::vector<float> nn_dists(static_cast<size_t>(mean_k));
+                    for (int64_t i = begin; i < end; ++i)
+                    {
+                        const int k = tree.nearestKSearch(static_cast<int>(i),
+                                                          static_cast<unsigned int>(mean_k),
+                                                          nn_indices, nn_dists);
+                        if (k == mean_k && !(nn_dists_max < nn_dists[static_cast<size_t>(k - 1)]))
+                            continue;
+                        to_keep[static_cast<size_t>(i)] = 0;
+                    }
+                });
+
+    retained.clear();
+    for (int64_t i = 0; i < n; ++i)
+        if (to_keep[static_cast<size_t>(i)] != 0)
+            retained.push_back(static_cast<int>(i));
+}
+
+// 与 PCL 1.15.0 StatisticalOutlierRemoval::applyFilterIndices 算术逐位等价：
+// 第一遍并行算每点 mean_k 个邻点的平均距离；全局均值/方差仍按原始下标顺序累加，
+// 保证浮点归约结果与串行版完全一致；第二遍用 mean + stddev_mul * stddev 判定。
+void ParallelStatisticalFilter(pcl::PointCloud<pcl::PointXYZ>& cloud, int32_t mean_k,
+                               double stddev_mul, pcl::Indices& retained)
+{
+    const int64_t n = static_cast<int64_t>(cloud.size());
+    const int searcher_k = mean_k + 1;  // 含查询点自身
+    pcl::PointCloud<pcl::PointXYZ>::Ptr non_owning(&cloud,
+                                                    [](pcl::PointCloud<pcl::PointXYZ>*) {});
+    pcl::KdTreeFLANN<pcl::PointXYZ> tree;
+    tree.setInputCloud(non_owning);
+
+    std::vector<float> distances(static_cast<size_t>(n), 0.0f);
+    ParallelFor(n, [&](int64_t begin, int64_t end)
+                {
+                    pcl::Indices nn_indices(static_cast<size_t>(searcher_k));
+                    std::vector<float> nn_dists(static_cast<size_t>(searcher_k));
+                    for (int64_t i = begin; i < end; ++i)
+                    {
+                        const int found = tree.nearestKSearch(static_cast<int>(i),
+                                                              static_cast<unsigned int>(searcher_k),
+                                                              nn_indices, nn_dists);
+                        if (found == 0)
+                            continue;   // 与 PCL 一致：查询失败时 distances[i] = 0
+                        double dist_sum = 0.0;
+                        for (size_t k = 1; k < nn_dists.size(); ++k) // k=0 是查询点自身
+                            dist_sum += std::sqrt(nn_dists[k]);
+                        distances[static_cast<size_t>(i)] =
+                            static_cast<float>(dist_sum / (nn_dists.size() - 1));
+                    }
+                });
+
+    double sum = 0.0, sq_sum = 0.0;
+    for (int64_t i = 0; i < n; ++i)
+    {
+        const float d = distances[static_cast<size_t>(i)];
+        sum += d;
+        sq_sum += d * d;
+    }
+    const double dn = static_cast<double>(n);
+    const double mean = sum / dn;
+    const double variance = (sq_sum - sum * sum / dn) / (dn - 1.0);
+    const double threshold = mean + stddev_mul * std::sqrt(variance);
+
+    retained.clear();
+    for (int64_t i = 0; i < n; ++i)
+        if (!(distances[static_cast<size_t>(i)] > threshold))
+            retained.push_back(static_cast<int>(i));
+}
 
 } // namespace
 
@@ -421,7 +561,7 @@ PB_API int32_t pb_filter_radius(const PclBridgeView* view, double radius, int32_
             SetError("半径参数非法（必须大于 0 且为有限数）");
             return PB_ERR_BAD_PARAM;
         }
-        if (min_neighbors < 1)
+        if (min_neighbors < 1 || static_cast<int64_t>(min_neighbors) + 1 > INT32_MAX)
         {
             SetError("最少邻点数参数非法（至少为 1）");
             return PB_ERR_BAD_PARAM;
@@ -430,12 +570,7 @@ PB_API int32_t pb_filter_radius(const PclBridgeView* view, double radius, int32_
                          [radius, min_neighbors](pcl::PointCloud<pcl::PointXYZ>& cloud,
                                                  pcl::Indices& retained)
                          {
-                             pcl::RadiusOutlierRemoval<pcl::PointXYZ> filter;
-                             filter.setInputCloud(pcl::PointCloud<pcl::PointXYZ>::Ptr(&cloud,
-                                                                                       [](pcl::PointCloud<pcl::PointXYZ>*) {}));
-                             filter.setRadiusSearch(radius);
-                             filter.setMinNeighborsInRadius(min_neighbors);
-                             filter.filter(retained);
+                             ParallelRadiusFilter(cloud, radius, min_neighbors, retained);
                          },
                          result, retained_count);
     }
@@ -488,12 +623,7 @@ PB_API int32_t pb_filter_statistical(const PclBridgeView* view, int32_t mean_k, 
                          [mean_k, stddev_mul](pcl::PointCloud<pcl::PointXYZ>& cloud,
                                               pcl::Indices& retained)
                          {
-                             pcl::StatisticalOutlierRemoval<pcl::PointXYZ> filter;
-                             filter.setInputCloud(pcl::PointCloud<pcl::PointXYZ>::Ptr(&cloud,
-                                                                                       [](pcl::PointCloud<pcl::PointXYZ>*) {}));
-                             filter.setMeanK(mean_k);
-                             filter.setStddevMulThresh(stddev_mul);
-                             filter.filter(retained);
+                             ParallelStatisticalFilter(cloud, mean_k, stddev_mul, retained);
                          },
                          result, retained_count, post_check);
     }
@@ -833,30 +963,37 @@ PB_API int32_t pb_kdtree_query_batch(void* tree, const float* queries, int64_t q
             out_indices[i] = -1;
             out_sqdist[i] = FLT_MAX;
         }
-        std::vector<int> indices(static_cast<size_t>(k), -1);
-        std::vector<float> distances(static_cast<size_t>(k), 0.0f);
-        int64_t slot = 0;
-        for (int64_t i = 0; i < query_count; ++i)
-        {
-            const int64_t o = i * 3;
-            pcl::PointXYZ query;
-            query.x = queries[o];
-            query.y = queries[o + 1];
-            query.z = queries[o + 2];
-            if (!IsValidXYZ(query.x, query.y, query.z))
-            {
-                slot += k; // 哨兵已填
-                continue;
-            }
-            size_t found = handle->tree.nearestKSearch(query, static_cast<unsigned int>(k),
-                                                       indices, distances);
-            for (size_t j = 0; j < static_cast<size_t>(k); ++j)
-            {
-                out_indices[slot] = j < found ? indices[j] : -1;
-                out_sqdist[slot] = j < found ? distances[j] : FLT_MAX;
-                ++slot;
-            }
-        }
+        // 每个查询写入独立的 [i*k, (i+1)*k) 槽位，按块并行且顺序与串行版本一致。
+        // KdTreeFLANN::nearestKSearch 为 const 只读查询，PCL 自身的 OpenMP 路径
+        // 也是并行调用同一接口，线程安全由 PCL/FLANN 保证。
+        ParallelFor(query_count, [&](int64_t begin, int64_t end)
+                    {
+                        std::vector<int> indices(static_cast<size_t>(k), -1);
+                        std::vector<float> distances(static_cast<size_t>(k), 0.0f);
+                        for (int64_t i = begin; i < end; ++i)
+                        {
+                            const int64_t o = i * 3;
+                            const float qx = queries[o];
+                            const float qy = queries[o + 1];
+                            const float qz = queries[o + 2];
+                            if (!IsValidXYZ(qx, qy, qz))
+                                continue;   // 哨兵已填
+                            pcl::PointXYZ query;
+                            query.x = qx;
+                            query.y = qy;
+                            query.z = qz;
+                            const size_t found = handle->tree.nearestKSearch(
+                                query, static_cast<unsigned int>(k), indices, distances);
+                            const int64_t slot = i * static_cast<int64_t>(k);
+                            for (size_t j = 0; j < static_cast<size_t>(k); ++j)
+                            {
+                                out_indices[slot + static_cast<int64_t>(j)] =
+                                    j < found ? indices[j] : -1;
+                                out_sqdist[slot + static_cast<int64_t>(j)] =
+                                    j < found ? distances[j] : FLT_MAX;
+                            }
+                        }
+                    });
         return PB_OK;
     }
     catch (const std::exception& ex)

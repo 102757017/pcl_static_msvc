@@ -92,6 +92,23 @@ jobs:
       - name: Build
         run: cmake --build build --config Release -- /m /v:m
 
+      # 在 Windows 上直接跑语义探针与大数据量并行校验，确保 std::thread 并行改写与 PCL 串行语义一致
+      - name: Run semantic probe
+        run: |
+          cl /nologo /std:c++17 /EHsc /I. /Fe:build\Release\probe_win.exe `
+            probe\pcl_bridge_probe.cpp build\Release\pcl_bridge.lib
+          $out = .\build\Release\probe_win.exe
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0 -or ($out -join "`n") -notmatch 'PROBE_ALL_OK') { exit 1 }
+
+      - name: Run parallel semantics check
+        run: |
+          cl /nologo /std:c++17 /EHsc /I. /Fe:build\Release\parallel_check.exe `
+            tests\parallel_check.cpp build\Release\pcl_bridge.lib
+          $out = .\build\Release\parallel_check.exe
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0 -or ($out -join "`n") -notmatch 'PARALLEL_CHECK_OK') { exit 1 }
+
       - name: Verify exports and dependencies
         run: |
           $dll = 'build\Release\pcl_bridge.dll'
