@@ -28,6 +28,12 @@
 #include <pcl/filters/radius_outlier_removal.h>
 #include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/sample_consensus/ransac.h>
+#include <pcl/sample_consensus/sac_model_plane.h>
+#include <pcl/sample_consensus/sac_model_sphere.h>
+#include <pcl/sample_consensus/sac_model_cylinder.h>
+
+#include <Eigen/Dense>
 
 #include <algorithm>
 #include <climits>
@@ -507,6 +513,200 @@ void ParallelStatisticalFilter(pcl::PointCloud<pcl::PointXYZ>& cloud, int32_t me
     for (int64_t i = 0; i < n; ++i)
         if (!(distances[static_cast<size_t>(i)] > threshold))
             retained.push_back(static_cast<int>(i));
+}
+
+// ---------------------------------------------------------------------------
+// RANSAC 拟合（ABI 2）：平面 / 球 / 圆柱
+// ---------------------------------------------------------------------------
+
+// 伪法线的邻域大小（点数更少时取点数）。圆柱模型的 PCL 实现必须有法线，
+// 桥接对外只收 XYZ，这里用 KdTree 的 k 近邻 PCA 求局部法线。
+constexpr int kCylinderNormalKnn = 10;
+
+// 非拥有点云指针：池化点云借给 PCL 模型用，池归还前模型不会存活
+pcl::PointCloud<pcl::PointXYZ>::Ptr NonOwningCloud(pcl::PointCloud<pcl::PointXYZ>& cloud)
+{
+    return pcl::PointCloud<pcl::PointXYZ>::Ptr(&cloud, [](pcl::PointCloud<pcl::PointXYZ>*) {});
+}
+
+// 圆柱拟合的伪法线：KdTree 的 k 近邻做一次 PCA，取最小特征值对应的特征向量。
+// 法线的**符号**不影响圆柱候选模型代数——computeModelCoefficients 用的是法线所在的
+// 直线（p ± t·n），直线集合与 n 的符号无关，不必做全局取向一致化。
+void EstimatePseudoNormals(const pcl::PointCloud<pcl::PointXYZ>& cloud,
+                           pcl::PointCloud<pcl::Normal>& normals)
+{
+    normals.clear();
+    normals.resize(cloud.size());
+    normals.is_dense = true;
+    normals.width = static_cast<uint32_t>(cloud.size());
+    normals.height = 1;
+    if (cloud.empty())
+        return;
+
+    pcl::PointCloud<pcl::PointXYZ>::ConstPtr non_owning(
+        &cloud, [](const pcl::PointCloud<pcl::PointXYZ>*) {});
+    pcl::KdTreeFLANN<pcl::PointXYZ> tree;
+    tree.setInputCloud(non_owning);
+    const int k = static_cast<int>(std::min<size_t>(static_cast<size_t>(kCylinderNormalKnn), cloud.size()));
+
+    ParallelFor(static_cast<int64_t>(cloud.size()), [&](int64_t begin, int64_t end)
+                {
+                    std::vector<int> nn_indices(static_cast<size_t>(k), -1);
+                    std::vector<float> nn_dists(static_cast<size_t>(k), 0.0f);
+                    for (int64_t i = begin; i < end; ++i)
+                    {
+                        const int found = tree.nearestKSearch(static_cast<int>(i),
+                                                              static_cast<unsigned int>(k),
+                                                              nn_indices, nn_dists);
+                        if (found < 3)
+                        {
+                            //近邻不足 3 个（孤立点簇）：给一个确定方向的伪法线，让 RANSAC 自行淘汰坏样本
+                            normals[static_cast<size_t>(i)].normal[0] = 0.0f;
+                            normals[static_cast<size_t>(i)].normal[1] = 0.0f;
+                            normals[static_cast<size_t>(i)].normal[2] = 1.0f;
+                            normals[static_cast<size_t>(i)].curvature = 0.0f;
+                            continue;
+                        }
+                        Eigen::Vector4f mean = Eigen::Vector4f::Zero();
+                        for (int j = 0; j < found; ++j)
+                            mean += cloud[static_cast<size_t>(nn_indices[static_cast<size_t>(j)])].getVector4fMap();
+                        mean /= static_cast<float>(found);
+                        Eigen::Matrix3f covariance = Eigen::Matrix3f::Zero();
+                        for (int j = 0; j < found; ++j)
+                        {
+                            const Eigen::Vector4f d =
+                                cloud[static_cast<size_t>(nn_indices[static_cast<size_t>(j)])].getVector4fMap() - mean;
+                            covariance += d.head<3>() * d.head<3>().transpose();
+                        }
+                        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> solver(covariance);
+                        const Eigen::Vector3f axis = solver.eigenvectors().col(0);
+                        normals[static_cast<size_t>(i)].normal[0] = axis[0];
+                        normals[static_cast<size_t>(i)].normal[1] = axis[1];
+                        normals[static_cast<size_t>(i)].normal[2] = axis[2];
+                        normals[static_cast<size_t>(i)].curvature = 0.0f;
+                    }
+                });
+}
+
+// RANSAC 拟合的公共骨架：参数校验 → 整理有效点 → 建模型跑 RANSAC → 精修 → 写系数与内点数。
+// make_model 按模型类型建模型（含圆柱的伪法线）；post_refine 在精修后调整系数（圆柱的轴点中点与高度）。
+// 未检出（RANSAC 失败 / 0 内点 / 有效点不足最小采样数）不是错误：返回 PB_OK、系数清零、内点 0，
+// 「内点数少于最少内点数判未检出」由调用方按自己的最少内点数语义收场。
+int32_t RunFit(const PclBridgeView* view, int64_t max_valid_points,
+               double distance_threshold, int32_t max_iterations, int32_t min_inliers,
+               int64_t coefficient_count, double* coefficients, int64_t* inlier_count,
+               const std::function<pcl::SampleConsensusModel<pcl::PointXYZ>::Ptr(
+                   pcl::PointCloud<pcl::PointXYZ>&)>& make_model,
+               const std::function<void(pcl::PointCloud<pcl::PointXYZ>&, const pcl::Indices&,
+                                        Eigen::VectorXf&)>& post_refine = nullptr)
+{
+    for (int64_t i = 0; i < coefficient_count; ++i)
+        coefficients[i] = 0.0;
+    *inlier_count = 0;
+    const int32_t check = ValidateView(view);
+    if (check != PB_OK)
+        return check;
+    if (!(distance_threshold > 0.0) || !std::isfinite(distance_threshold))
+    {
+        SetError("距离阈值参数非法（必须大于 0 且为有限数）");
+        return PB_ERR_BAD_PARAM;
+    }
+    if (max_iterations < 1)
+    {
+        SetError("最大迭代次数参数非法（至少为 1）");
+        return PB_ERR_BAD_PARAM;
+    }
+    if (min_inliers < 1)
+    {
+        SetError("最少内点数参数非法（至少为 1）");
+        return PB_ERR_BAD_PARAM;
+    }
+    if (max_valid_points <= 0)
+    {
+        SetError("有效点数上限参数非法（必须为正数）");
+        return PB_ERR_BAD_PARAM;
+    }
+
+    FilterWorkspace* work = AcquireWorkspace();
+    const int32_t gathered = GatherValidPoints(*view, *work);
+    if (gathered != PB_OK)
+    {
+        ReleaseWorkspace(work);
+        return gathered;
+    }
+    if (static_cast<int64_t>(work->cloud.size()) > max_valid_points)
+    {
+        ReleaseWorkspace(work);
+        SetError("有效点数超过上限，请先用 93 号「点云采样」下采样");
+        return PB_ERR_TOO_LARGE;
+    }
+
+    try
+    {
+        pcl::SampleConsensusModel<pcl::PointXYZ>::Ptr model = make_model(work->cloud);
+        //固定随机种子：PCL 的 SampleConsensus 默认（random=false）用固定种子（12345），
+        //同一输入与参数逐次结果可复现
+        pcl::RandomSampleConsensus<pcl::PointXYZ> sac(model, distance_threshold);
+        sac.setMaxIterations(max_iterations);
+        if (!sac.computeModel())
+        {
+            ReleaseWorkspace(work);
+            return PB_OK;
+        }
+        pcl::Indices inliers;
+        sac.getInliers(inliers);
+        if (inliers.empty())
+        {
+            ReleaseWorkspace(work);
+            return PB_OK;
+        }
+        Eigen::VectorXf coefficient;
+        sac.getModelCoefficients(coefficient);
+        //最小二乘精修：PCL 1.15 的 optimizeModelCoefficients 无返回值，失败时把原始系数
+        //原样拷进出参（等价于保留 RANSAC 原始系数）；精修结果含非有限值同样回落
+        Eigen::VectorXf refined;
+        model->optimizeModelCoefficients(inliers, coefficient, refined);
+        bool refinedValid = refined.size() >= coefficient_count && refined.allFinite();
+        if (refinedValid)
+            coefficient = refined;
+        //精修成功后按精修系数重选一次内点：内点数必须与发布的系数同口径
+        //（RANSAC 的内点是围绕精修前的模型选的，早停时两者会差一截）。
+        //重选为空（病态退化）时保留 RANSAC 内点
+        if (refinedValid)
+        {
+            pcl::Indices refinedInliers;
+            model->selectWithinDistance(coefficient, distance_threshold, refinedInliers);
+            if (!refinedInliers.empty())
+                inliers = refinedInliers;
+        }
+        if (!coefficient.allFinite() || coefficient.size() < coefficient_count)
+        {
+            //退化模型（如共面四点的球）PCL 可能给出非有限系数：按未检出收场
+            ReleaseWorkspace(work);
+            for (int64_t i = 0; i < coefficient_count; ++i)
+                coefficients[i] = 0.0;
+            return PB_OK;
+        }
+        if (post_refine != nullptr)
+            post_refine(work->cloud, inliers, coefficient);
+        for (int64_t i = 0; i < coefficient_count; ++i)
+            coefficients[i] = static_cast<double>(coefficient[static_cast<Eigen::Index>(i)]);
+        *inlier_count = static_cast<int64_t>(inliers.size());
+        ReleaseWorkspace(work);
+        return PB_OK;
+    }
+    catch (const std::exception& ex)
+    {
+        ReleaseWorkspace(work);
+        SetError(std::string("PCL 拟合内部异常：") + ex.what());
+        return PB_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        ReleaseWorkspace(work);
+        SetError("PCL 拟合内部异常（未知错误）");
+        return PB_ERR_INTERNAL;
+    }
 }
 
 } // namespace
@@ -1014,4 +1214,149 @@ PB_API void pb_kdtree_release(void* tree)
     if (tree == nullptr)
         return;
     ReleaseTree(static_cast<TreeHandle*>(tree));
+}
+
+// ---------------------------------------------------------------------------
+// RANSAC 拟合（ABI 2）
+// ---------------------------------------------------------------------------
+
+PB_API int32_t pb_fit_plane(const PclBridgeView* view, double distance_threshold, int32_t max_iterations,
+                            int32_t min_inliers, int64_t max_valid_points,
+                            double* coefficients, int64_t* inlier_count)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (coefficients == nullptr || inlier_count == nullptr)
+        {
+            SetError("平面拟合接口的出参指针为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        return RunFit(view, max_valid_points, distance_threshold, max_iterations, min_inliers,
+                      4, coefficients, inlier_count,
+                      [](pcl::PointCloud<pcl::PointXYZ>& cloud)
+                          -> pcl::SampleConsensusModel<pcl::PointXYZ>::Ptr
+                      {
+                          pcl::SampleConsensusModelPlane<pcl::PointXYZ>::Ptr model(
+                              new pcl::SampleConsensusModelPlane<pcl::PointXYZ>(NonOwningCloud(cloud), false));
+                          return model;
+                      });
+    }
+    catch (...)
+    {
+        SetError("平面拟合发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_fit_sphere(const PclBridgeView* view, double distance_threshold, int32_t max_iterations,
+                             int32_t min_inliers, int64_t max_valid_points,
+                             double* coefficients, int64_t* inlier_count)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (coefficients == nullptr || inlier_count == nullptr)
+        {
+            SetError("球拟合接口的出参指针为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        return RunFit(view, max_valid_points, distance_threshold, max_iterations, min_inliers,
+                      4, coefficients, inlier_count,
+                      [](pcl::PointCloud<pcl::PointXYZ>& cloud)
+                          -> pcl::SampleConsensusModel<pcl::PointXYZ>::Ptr
+                      {
+                          pcl::SampleConsensusModelSphere<pcl::PointXYZ>::Ptr model(
+                              new pcl::SampleConsensusModelSphere<pcl::PointXYZ>(NonOwningCloud(cloud), false));
+                          return model;
+                      });
+    }
+    catch (...)
+    {
+        SetError("球拟合发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
+}
+
+PB_API int32_t pb_fit_cylinder(const PclBridgeView* view, double distance_threshold, int32_t max_iterations,
+                               int32_t min_inliers, int64_t max_valid_points,
+                               double* coefficients, int64_t* inlier_count, double* height)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ClearError();
+    try
+    {
+        if (coefficients == nullptr || inlier_count == nullptr)
+        {
+            SetError("圆柱拟合接口的出参指针为空");
+            return PB_ERR_NULL_POINTER;
+        }
+        double local_height = 0.0;
+        int64_t local_count = 0;
+        const int32_t code = RunFit(view, max_valid_points, distance_threshold, max_iterations, min_inliers,
+                                    7, coefficients, &local_count,
+                                    [](pcl::PointCloud<pcl::PointXYZ>& cloud)
+                                        -> pcl::SampleConsensusModel<pcl::PointXYZ>::Ptr
+                                    {
+                                        //圆柱模型的 PCL 实现必须有法线：对外仍纯 XYZ，
+                                        //邻域 PCA 现算伪法线喂给它（第一版不暴露半径上下限，保持 PCL 默认）
+                                        pcl::PointCloud<pcl::Normal>::Ptr normals(new pcl::PointCloud<pcl::Normal>());
+                                        EstimatePseudoNormals(cloud, *normals);
+                                        pcl::SampleConsensusModelCylinder<pcl::PointXYZ, pcl::Normal>::Ptr model(
+                                            new pcl::SampleConsensusModelCylinder<pcl::PointXYZ, pcl::Normal>(
+                                                NonOwningCloud(cloud), false));
+                                        model->setInputNormals(normals);
+                                        return model;
+                                    },
+                                    [&local_height](pcl::PointCloud<pcl::PointXYZ>& cloud,
+                                                    const pcl::Indices& inliers,
+                                                    Eigen::VectorXf& coefficient)
+                                    {
+                                        //轴向单位化；轴点移到内点轴向范围的中点，高度 = 内点轴向投影极差
+                                        Eigen::Vector4f axis(coefficient[3], coefficient[4], coefficient[5], 0.0f);
+                                        if (!axis.allFinite() || axis.head<3>().norm() < 1e-12f)
+                                            return;
+                                        axis.normalize();
+                                        Eigen::Vector4f axis_point(coefficient[0], coefficient[1], coefficient[2], 0.0f);
+                                        double t_min = 0.0, t_max = 0.0;
+                                        bool any = false;
+                                        for (const auto& index : inliers)
+                                        {
+                                            const Eigen::Vector4f p =
+                                                cloud[static_cast<size_t>(index)].getVector4fMap();
+                                            const double t = static_cast<double>((p - axis_point).dot(axis));
+                                            if (!any)
+                                            {
+                                                t_min = t_max = t;
+                                                any = true;
+                                                continue;
+                                            }
+                                            if (t < t_min) t_min = t;
+                                            if (t > t_max) t_max = t;
+                                        }
+                                        if (!any)
+                                            return;
+                                        axis_point += axis * static_cast<float>((t_min + t_max) / 2.0);
+                                        coefficient[0] = axis_point[0];
+                                        coefficient[1] = axis_point[1];
+                                        coefficient[2] = axis_point[2];
+                                        coefficient[3] = axis[0];
+                                        coefficient[4] = axis[1];
+                                        coefficient[5] = axis[2];
+                                        local_height = t_max - t_min;
+                                    });
+        if (code != PB_OK)
+            return code;
+        *inlier_count = local_count;
+        if (height != nullptr)
+            *height = local_count > 0 ? local_height : 0.0;
+        return PB_OK;
+    }
+    catch (...)
+    {
+        SetError("圆柱拟合发生未知异常");
+        return PB_ERR_INTERNAL;
+    }
 }

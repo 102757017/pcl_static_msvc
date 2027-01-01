@@ -134,7 +134,8 @@ jobs:
           $required = 'pb_version','pb_abi_version','pb_is_available','pb_last_error',
                       'pb_filter_radius','pb_filter_statistical','pb_result_write','pb_result_release',
                       'pb_pack_coords_f32','pb_pack_coords_f64','pb_pack_colors_u8','pb_buffer_release',
-                      'pb_kdtree_create','pb_kdtree_query_batch','pb_kdtree_release'
+                      'pb_kdtree_create','pb_kdtree_query_batch','pb_kdtree_release',
+                      'pb_fit_plane','pb_fit_sphere','pb_fit_cylinder'
           $missing = $required | Where-Object { $exports -notmatch [regex]::Escape($_) }
           if ($missing) {
             Write-Host "MISSING EXPORTS: $($missing -join ', ')"

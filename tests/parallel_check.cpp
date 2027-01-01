@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 static int g_failures = 0;
@@ -231,6 +232,41 @@ int main()
             }
         }
         pb_kdtree_release(tree);
+    }
+
+
+    // ---- 4. RANSAC 拟合（ABI 2）：多线程串行化下的结果一致与可复现 ----
+    {
+        const PclBridgeView v = MakeView();
+        double coef_a[4] = { 0, 0, 0, 0 };
+        int64_t inliers_a = -1;
+        CHECK(pb_fit_plane(&v, 0.3, 1000, 10, kTotal, coef_a, &inliers_a) == PB_OK, "fit_plane single");
+
+        // 并发拟合：桥接层全局互斥串行化——所有线程拿到与单线程一致的结果
+        std::vector<std::thread> workers;
+        std::vector<int> codes(4, -1);
+        std::vector<std::vector<double>> thread_coef(4, std::vector<double>(4, 0.0));
+        std::vector<int64_t> thread_inliers(4, -1);
+        for (int t = 0; t < 4; ++t)
+        {
+            workers.emplace_back([&, t]()
+            {
+                codes[static_cast<size_t>(t)] = pb_fit_plane(&v, 0.3, 1000, 10, kTotal,
+                                                             thread_coef[static_cast<size_t>(t)].data(),
+                                                             &thread_inliers[static_cast<size_t>(t)]);
+            });
+        }
+        for (auto& w : workers)
+            w.join();
+        for (int t = 0; t < 4; ++t)
+        {
+            CHECK(codes[static_cast<size_t>(t)] == PB_OK, "fit_plane concurrent ok");
+            CHECK(thread_inliers[static_cast<size_t>(t)] == inliers_a,
+                  "fit_plane concurrent inliers match single-thread");
+            for (int c = 0; c < 4; ++c)
+                CHECK(thread_coef[static_cast<size_t>(t)][static_cast<size_t>(c)] == coef_a[c],
+                      "fit_plane concurrent coefficients match single-thread");
+        }
     }
 
     if (g_failures == 0)

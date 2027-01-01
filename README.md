@@ -1,7 +1,16 @@
 # pcl_static_msvc — pcl_bridge.dll CI 构建仓库
 
 为 [Robot Vision++](https://gitee.com/sunny_ho/robot_vision)（gitee）的 97 号「点云滤波」
-工具构建自包含的原生桥接库 `pcl_bridge.dll`（ADR 0111，工单 `.scratch/point-cloud-filter/`）。
+与 117–119 号「平面/圆柱体/球体检测」工具构建自包含的原生桥接库 `pcl_bridge.dll`
+（ADR 0111 与 ADR 0120，工单 `.scratch/point-cloud-filter/` 与 `.scratch/point-cloud-geometry-detect/`）。
+
+**ABI 2（2027-01-01）**：新增 `pb_fit_plane` / `pb_fit_sphere` / `pb_fit_cylinder` 三个 RANSAC 拟合导出。
+拟合约定：固定随机种子（PCL `random=false`，种子 12345）逐次可复现；RANSAC 后用
+`optimizeModelCoefficients` 做一次最小二乘精修，精修失败（PCL 1.15 无返回值、失败时原样拷回）或
+结果含非有限值时保留 RANSAC 原始系数；精修成功后按精修系数 `selectWithinDistance` 重选一次内点，
+使内点数与发布系数同口径；RANSAC 找不到模型 / 0 内点 / 有效点不足最小采样数返回 `PB_OK` 且内点 0
+（「内点数少于最少内点数判未检出」由托管侧收场）；圆柱模型的 PCL 实现必须有法线，
+原生层用 KdTree 的 k 近邻（k=10）PCA 现算伪法线喂给它，对外接口仍只收 XYZ。
 
 本仓库只承担**构建**职责：源码与 gitee 侧 `libs/pcl-bridge/` 保持一致，
 GitHub Actions（`build.yml`）在 Windows runner 上用 vcpkg 的静态 PCL
@@ -13,7 +22,7 @@ GitHub Actions（`build.yml`）在 Windows runner 上用 vcpkg 的静态 PCL
 
 - `dumpbin /dependents` 的 import 表**不含** `pcl_*` / `boost_*` / `flann` /
   `VCOMP` / `VCRUNTIME` / `MSVCP` / `CONCRT`（全部静态链接进 DLL）；
-- `dumpbin /exports` 包含全部 15 个 `pb_*` C ABI 导出；
+- `dumpbin /exports` 包含全部 18 个 `pb_*` C ABI 导出（ABI 2：滤波/打包/KD-Tree 15 个 + 拟合 3 个）；
 - Windows 上直接运行语义探针（`PROBE_ALL_OK`）与大数据量并行校验（`PARALLEL_CHECK_OK`）；
 - 版本与库清单记录在 artifact 的 `versions.txt`。
 
@@ -37,9 +46,9 @@ Actions 使用 vcpkg 已安装树 + 二进制包两层快照缓存，
 
 | 文件 | 说明 |
 |---|---|
-| `pcl_bridge.h` | 纯 C ABI 头文件（`PCL_BRIDGE_ABI_VERSION = 1`，与 gitee 侧托管声明同步） |
-| `pcl_bridge.cpp` | 实现：指针视图、原生复用池、两段式滤波、KD-Tree 批量最近邻 |
-| `probe/pcl_bridge_probe.cpp` | 语义探针（Linux 已实测 `PROBE_ALL_OK`，Windows 可选编译） |
+| `pcl_bridge.h` | 纯 C ABI 头文件（`PCL_BRIDGE_ABI_VERSION = 2`，与 gitee 侧托管声明同步） |
+| `pcl_bridge.cpp` | 实现：指针视图、原生复用池、两段式滤波、KD-Tree 批量最近邻、RANSAC 拟合（平面/球/圆柱） |
+| `probe/pcl_bridge_probe.cpp` | 语义探针（Linux 已实测 `PROBE_ALL_OK`，含拟合语义，Windows 可选编译） |
 | `CMakeLists.txt` | 静态运行时 + 只链所需 PCL 组件 + 移除 OpenMP 链接项 |
 | `vcpkg.json` | manifest（builtin-baseline 固定 vcpkg 2025.06.13；PCL 解析为 1.15.x） |
 | `triplets/x64-windows-static.cmake` | 自定义 triplet：静态 CRT + `/arch:AVX2` + `-DWITH_OPENMP=OFF` |

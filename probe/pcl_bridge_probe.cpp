@@ -521,6 +521,143 @@ int main()
         pb_result_release(r);
     }
 
+
+    // ---- 9. RANSAC 拟合（ABI 2）：平面 / 球 / 圆柱 ----
+    {
+        // 平面：z = 2 的 20 个内点（固定网格）+ 4 个远处噪点
+        std::vector<float> plane_xyz;
+        for (int i = 0; i < 20; ++i)
+            plane_xyz.insert(plane_xyz.end(), {
+                -9.0f + static_cast<float>(i % 5) * 4.0f,
+                -4.5f + static_cast<float>(i / 5) * 3.0f,
+                2.0f + ((i % 3) - 1) * 0.01f });
+        for (int i = 0; i < 4; ++i)
+            plane_xyz.insert(plane_xyz.end(), { 60.0f + i, 60.0f + i, 60.0f + i });
+        PclBridgeView pv;
+        std::memset(&pv, 0, sizeof(pv));
+        pv.coords = plane_xyz.data();
+        pv.rows = static_cast<int64_t>(plane_xyz.size() / 3);
+        pv.cols = 1;
+        pv.coord_step_bytes = 12;
+
+        double coef[4];
+        int64_t inliers = 0;
+        CHECK(pb_fit_plane(&pv, 0.5, 1000, 10, 5000000, coef, &inliers) == PB_OK, "pb_fit_plane ok");
+        CHECK(inliers == 20, "plane inlier count excludes outliers");
+        const double n_len = std::sqrt(coef[0] * coef[0] + coef[1] * coef[1] + coef[2] * coef[2]);
+        CHECK(std::fabs(n_len - 1.0) < 1e-5, "plane normal normalized");
+        CHECK(std::fabs(coef[0] + coef[1] + coef[2] * 2.0 + coef[3]) < 0.2, "plane equation holds");
+        double coef2[4];
+        int64_t inliers2 = 0;
+        CHECK(pb_fit_plane(&pv, 0.5, 1000, 10, 5000000, coef2, &inliers2) == PB_OK, "pb_fit_plane rerun ok");
+        CHECK(inliers2 == inliers && coef2[0] == coef[0] && coef2[1] == coef[1]
+                  && coef2[2] == coef[2] && coef2[3] == coef[3],
+              "plane fit reproducible with fixed seed");
+
+        // 球：球心 (5,-3,2)、半径 10 的 60 个螺旋分布点
+        std::vector<float> sphere_xyz;
+        for (int i = 0; i < 60; ++i)
+        {
+            const double z = -1.0 + 2.0 * (i + 0.5) / 60.0;
+            const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
+            const double a = i * 2.39996322972865332;
+            sphere_xyz.insert(sphere_xyz.end(), {
+                5.0f + static_cast<float>(r * std::cos(a)) * 10.0f,
+                -3.0f + static_cast<float>(r * std::sin(a)) * 10.0f,
+                2.0f + static_cast<float>(z) * 10.0f });
+        }
+        PclBridgeView sv;
+        std::memset(&sv, 0, sizeof(sv));
+        sv.coords = sphere_xyz.data();
+        sv.rows = 60;
+        sv.cols = 1;
+        sv.coord_step_bytes = 12;
+        double scoef[4];
+        int64_t s_inliers = 0;
+        CHECK(pb_fit_sphere(&sv, 0.5, 2000, 10, 5000000, scoef, &s_inliers) == PB_OK, "pb_fit_sphere ok");
+        CHECK(s_inliers >= 30, "sphere inlier count at least half");
+        CHECK(std::fabs(scoef[0] - 5.0) < 0.5 && std::fabs(scoef[1] + 3.0) < 0.5
+                  && std::fabs(scoef[2] - 2.0) < 0.5, "sphere center close");
+        CHECK(std::fabs(scoef[3] - 10.0) < 0.5, "sphere radius close");
+
+        // 圆柱：轴 = Y、过 (0,0,0)、半径 5、t ∈ [-10, 10)。
+        // 内点用 10 环 × 12 方位的规则网格（伪法线依赖邻域 PCA，方位与高度强相关的稀疏
+        // 螺旋会让邻域拉成长弧、法线失真——网格点的 k 近邻是局部小面片，法线可靠）
+        std::vector<float> cyl_xyz;
+        for (int ring = 0; ring < 10; ++ring)
+        {
+            const double t = -10.0 + ring * 2.0;
+            for (int j = 0; j < 12; ++j)
+            {
+                const double a = j * (6.283185307179586 / 12.0) + ring * 0.13;
+                cyl_xyz.insert(cyl_xyz.end(), {
+                    5.0f * static_cast<float>(std::cos(a)),
+                    static_cast<float>(t),
+                    5.0f * static_cast<float>(std::sin(a)) });
+            }
+        }
+        for (int i = 0; i < 5; ++i)
+            cyl_xyz.insert(cyl_xyz.end(), { 120.0f + i, -60.0f + i, 90.0f + i });
+        PclBridgeView cv;
+        std::memset(&cv, 0, sizeof(cv));
+        cv.coords = cyl_xyz.data();
+        cv.rows = static_cast<int64_t>(cyl_xyz.size() / 3);
+        cv.cols = 1;
+        cv.coord_step_bytes = 12;
+        double ccoef[7];
+        int64_t c_inliers = 0;
+        double height = 0.0;
+        CHECK(pb_fit_cylinder(&cv, 0.5, 5000, 20, 5000000, ccoef, &c_inliers, &height) == PB_OK,
+              "pb_fit_cylinder ok");
+        CHECK(c_inliers >= 50, "cylinder inlier count at least half (pseudo-normal path)");
+        CHECK(std::fabs(ccoef[6] - 5.0) < 0.5, "cylinder radius close");
+        const double ax_len = std::sqrt(ccoef[3] * ccoef[3] + ccoef[4] * ccoef[4] + ccoef[5] * ccoef[5]);
+        CHECK(std::fabs(ax_len - 1.0) < 1e-5, "cylinder axis normalized");
+        CHECK(std::fabs(std::fabs(ccoef[4]) - 1.0) < 0.05, "cylinder axis close to Y");
+        CHECK(std::fabs(height - 19.5) < 2.0, "cylinder height = inlier axial range");
+        CHECK(std::fabs(ccoef[0]) < 1.5 && std::fabs(ccoef[2]) < 1.5, "axis point at axial midpoint");
+        double ccoef2[7];
+        int64_t c_inliers2 = 0;
+        double height2 = 0.0;
+        CHECK(pb_fit_cylinder(&cv, 0.5, 5000, 20, 5000000, ccoef2, &c_inliers2, &height2) == PB_OK,
+              "pb_fit_cylinder rerun ok");
+        CHECK(c_inliers2 == c_inliers && height2 == height
+                  && std::memcmp(ccoef, ccoef2, sizeof(ccoef)) == 0,
+              "cylinder fit reproducible with fixed seed");
+
+        // 未检出与错误码
+        std::vector<float> few = { 0, 0, 0, 1, 0, 0 };
+        PclBridgeView fv;
+        std::memset(&fv, 0, sizeof(fv));
+        fv.coords = few.data();
+        fv.rows = 2;
+        fv.cols = 1;
+        fv.coord_step_bytes = 12;
+        double fcoef[4];
+        int64_t f_inliers = -1;
+        CHECK(pb_fit_plane(&fv, 0.5, 1000, 10, 5000000, fcoef, &f_inliers) == PB_OK && f_inliers == 0,
+              "undersampled fit is not an error (inliers 0)");
+        CHECK(pb_fit_plane(&pv, -1.0, 1000, 10, 5000000, fcoef, &f_inliers) == PB_ERR_BAD_PARAM,
+              "plane threshold <= 0 rejected");
+        CHECK(pb_fit_sphere(&sv, 0.5, 0, 10, 5000000, fcoef, &f_inliers) == PB_ERR_BAD_PARAM,
+              "sphere max_iterations < 1 rejected");
+        CHECK(pb_fit_cylinder(&cv, 0.5, 1000, 0, 5000000, ccoef, &c_inliers, &height) == PB_ERR_BAD_PARAM,
+              "cylinder min_inliers < 1 rejected");
+        CHECK(pb_fit_plane(&pv, 0.5, 1000, 10, 0, fcoef, &f_inliers) == PB_ERR_BAD_PARAM,
+              "fit max_valid_points <= 0 rejected");
+        CHECK(pb_fit_plane(&pv, 0.5, 1000, 10, 5000000, nullptr, &f_inliers) == PB_ERR_NULL_POINTER,
+              "fit null coefficients rejected");
+        float bad[3] = { std::nanf(""), std::nanf(""), std::nanf("") };
+        PclBridgeView bv;
+        std::memset(&bv, 0, sizeof(bv));
+        bv.coords = bad;
+        bv.rows = 1;
+        bv.cols = 1;
+        bv.coord_step_bytes = 12;
+        CHECK(pb_fit_plane(&bv, 0.5, 1000, 10, 5000000, fcoef, &f_inliers) == PB_ERR_EMPTY,
+              "fit all-NaN view rejected");
+    }
+
     if (g_failures == 0)
     {
         std::printf("PROBE_ALL_OK\n");

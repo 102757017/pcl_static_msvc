@@ -31,7 +31,8 @@ extern "C" {
 #endif
 
 // ABI 版本：签名或结构布局变化时 +1。pb_abi_version() 返回值不等于本值时，调用方必须拒绝加载。
-#define PCL_BRIDGE_ABI_VERSION 1
+// 版本 2（2027-01-01，.scratch/point-cloud-geometry-detect）：新增平面 / 球 / 圆柱 RANSAC 拟合导出。
+#define PCL_BRIDGE_ABI_VERSION 2
 
 // 导出标记：构建 DLL 的翻译单元定义 PCL_BRIDGE_BUILDING；Windows 上显式导出，
 // 其余平台靠默认可见性（链接时用 -fvisibility=hidden 的工程可自行加 default 属性）。
@@ -149,6 +150,39 @@ PB_API int32_t pb_kdtree_query_batch(void* tree, const float* queries, int64_t q
                               int32_t k, int32_t* out_indices, float* out_sqdist);
 
 PB_API void pb_kdtree_release(void* tree);
+
+// ---- RANSAC 拟合（ABI 2 新增）：平面 / 球 / 圆柱 ----
+// 约定（三个入口一致）：
+//   * 拟合用 pcl::RandomSampleConsensus + SampleConsensusModel*（sample_consensus 已在链接清单内），
+//     纯 XYZ 拟合、不依赖输入法线：圆柱模型（SampleConsensusModelCylinder）在 PCL 里必须提供法线，
+//     原生层用 KdTree 的 k 近邻 PCA 现算伪法线喂给它（对外接口仍只收坐标视图）。
+//   * 随机种子固定（PCL SampleConsensus/Model 的 random=false 路径，种子 12345）：
+//     同一输入与参数逐次结果可复现。
+//   * RANSAC 选出内点后用模型系数优化做一次最小二乘精修（optimizeModelCoefficients）；
+//     精修失败或结果含非有限值时保留 RANSAC 原始系数。
+//   * 未检出不是错误：RANSAC 找不到模型 / 内点为 0 / 有效点数少于模型最小采样数时，
+//     返回 PB_OK、*inlier_count 写 0、系数缓冲全 0——「内点数少于最少内点数判未检出」
+//     由调用方按自己的最少内点数语义收场。
+//   * 系数缓冲由调用方按各模型系数个数分配：平面与球各 4 个，圆柱 7 个。
+//     distance_threshold / max_iterations / min_inliers / max_valid_points 语义与滤波一致，
+//     非法时返回 PB_ERR_BAD_PARAM；输入没有有效点返回 PB_ERR_EMPTY；超上限返回 PB_ERR_TOO_LARGE。
+//
+// 平面：coefficients = [nx, ny, nz, d]，nx·x + ny·y + nz·z + d = 0（法线符号取 PCL 原样，
+//       规范化「最大绝对值分量取正」由托管层做）。
+PB_API int32_t pb_fit_plane(const PclBridgeView* view, double distance_threshold, int32_t max_iterations,
+                     int32_t min_inliers, int64_t max_valid_points,
+                     double* coefficients /*4*/, int64_t* inlier_count);
+
+// 球：coefficients = [cx, cy, cz, r]。
+PB_API int32_t pb_fit_sphere(const PclBridgeView* view, double distance_threshold, int32_t max_iterations,
+                      int32_t min_inliers, int64_t max_valid_points,
+                      double* coefficients /*4*/, int64_t* inlier_count);
+
+// 圆柱：coefficients = [px, py, pz, dx, dy, dz, r]，轴点 (px,py,pz) 已调整为内点轴向范围的**中点**，
+//       轴向 (dx,dy,dz) 单位化；height 输出内点沿轴向投影的极差（可为 NULL，不需要时传 NULL）。
+PB_API int32_t pb_fit_cylinder(const PclBridgeView* view, double distance_threshold, int32_t max_iterations,
+                        int32_t min_inliers, int64_t max_valid_points,
+                        double* coefficients /*7*/, int64_t* inlier_count, double* height);
 
 #ifdef __cplusplus
 } // extern "C"
